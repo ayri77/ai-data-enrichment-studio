@@ -295,6 +295,18 @@ def test_keeping_nothing_found_needs_a_persistent_ttl_for_the_binding() -> None:
         )
 
 
+def test_keeping_unresolved_answers_needs_a_memoizable_binding_and_no_persistent_cache() -> None:
+    binding = ("resolve_entity", "wikidata")
+    kept = JobExecutionPolicy(
+        memoizable_providers=frozenset({binding}), kept_unresolved=frozenset({binding})
+    )
+    assert kept.kept_unresolved == {binding}
+    assert kept.persistent_cache_ttls == {}
+    assert JobExecutionPolicy().kept_unresolved == frozenset()
+    with pytest.raises(ValidationError, match="memoizable provider"):
+        JobExecutionPolicy(kept_unresolved=frozenset({binding}))
+
+
 def test_persistent_cache_accounting_and_memoization_from_sqlite_hits() -> None:
     metrics = JobExecutionMetrics(
         logical_operations=4,

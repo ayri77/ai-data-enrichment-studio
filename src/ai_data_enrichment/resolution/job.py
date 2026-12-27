@@ -14,7 +14,7 @@ from ai_data_enrichment.capabilities.bindings import find_binding, name_resoluti
 from ai_data_enrichment.domain.enrichment_plan import PlanStep
 from ai_data_enrichment.execution.contracts import CapabilityHandler
 from ai_data_enrichment.execution.job_models import JobExecutionPolicy
-from ai_data_enrichment.execution.memoization import MemoCapacity
+from ai_data_enrichment.execution.memoization import UNRESOLVED_ANSWERS, MemoCapacity
 from ai_data_enrichment.execution.models import OperationResult, RuntimeValue
 from ai_data_enrichment.execution.operation_keys import persistent_key_digest
 from ai_data_enrichment.resolution.input_errors import MAX_NAME_LENGTH, UnusableInput
@@ -164,8 +164,17 @@ class ResolutionMemoMetrics:
     capacity_skips: int
 
 
+# The decisions behind the two kept answers: several plausible matches, and a completed
+# search with none. An incomplete search or a provider failure has another status.
+_UNRESOLVED_DECISIONS = frozenset({"needs_review", "unresolved"})
+
+
 class AuditedResolutionHandler:
-    """Cache *paired* approved successes and expose the last source decision."""
+    """Cache *paired* approved successes and expose the last source decision.
+
+    Where the job policy asks for it (``kept_unresolved``), the pairs of the answers
+    "ambiguous" and "not found" are kept too, in this job's memory only.
+    """
 
     def __init__(
         self,
@@ -308,6 +317,15 @@ class AuditedResolutionHandler:
             self._retain(digest, pair, memo_allowed)
         elif pair.report.decision.selected is not None:
             raise ValueError("Failed operation cannot contain a resolved decision.")
+        elif (
+            binding in self._job_policy.kept_unresolved
+            and result.error_code in UNRESOLVED_ANSWERS
+            and pair.report.decision.status in _UNRESOLVED_DECISIONS
+        ):
+            # The source answered, and a repeat of the name would get the same answer.
+            # The pair is kept with its report, so every later row links to the same
+            # review item. Memory only: the paired SQLite store is not written.
+            self._retain(digest, pair, memo_allowed)
         self.last = pair
         return result
 
@@ -315,7 +333,7 @@ class AuditedResolutionHandler:
         if not allowed:
             return
         # Capacity is shared with ordinary operation memoization. Once full,
-        # successful results are not retained; existing entries stay put.
+        # further results are not retained; existing entries stay put.
         if self._shared_capacity.reserve():
             self._memory[digest] = pair
         else:

@@ -51,7 +51,15 @@ Canonicalization is **structural, not speculative semantic normalization**. For 
 
 **Conservative initial eligibility:** Reuse only explicitly approved, successful, immutable `OperationResult` values; failures, ambiguous results and transient transport errors are **not** memoized in #34. Reused results retain their original typed value and `Evidence`; every consuming row still receives its own `StepExecutionResult` and `record_id`. A repeated failure may therefore invoke its handler again. Cross-job caching in #35 remains success-only; retry/budget behavior and approved fallback are implemented separately in #36.
 
-`max_memoized_results` bounds retained successes. Once full, new unique operations still execute but are not memoized; count these capacity skips. Entries already present can still be reused. No silent eviction or cross-job persistence is required by #34.
+**Unresolved answers of a name search (added later, opt-in):** a binding named in `JobExecutionPolicy.kept_unresolved` also keeps the answers `AMBIGUOUS` and `NOT_FOUND` for the rest of the job, so a name that repeats costs one handler call per job. These two are answers of the source, and a repeat of the same operation would get the same one. Rules:
+
+- In the job's memory only. Nothing is written to either SQLite cache, so the next job asks again; the persistent contract stays success-only (plus `kept_nothing_found`).
+- Only these two codes. `PROVIDER_ERROR`, exhausted retries or budgets, an invalid response and `INCOMPLETE_VERIFICATION` are never kept: the next row with that name asks again, and an answer it then gets is the one that is kept.
+- The audited handler (`resolution/job.py`) keeps the failed result **with its report**, and only when the report's decision is `needs_review` or `unresolved`. Every row that repeats the name is linked to the same audit entry and review item, with the same candidates as before.
+- A reuse is counted in `reused_operations`; a kept answer takes one slot of `max_memoized_results`, like a success.
+- The binding must be in `memoizable_providers`. The policy field is empty by default; `build_live_executor` sets it for the bindings that resolve a name (`geocode`, `resolve_entity`). A choice the user approved is still never memoized.
+
+`max_memoized_results` bounds retained answers. Once full, new unique operations still execute but are not memoized; count these capacity skips. Entries already present can still be reused. No silent eviction or cross-job persistence is required by #34.
 
 ## 4. Failure and correctness behavior
 
@@ -71,8 +79,8 @@ Job metrics must distinguish:
 | `total_rows`, `successful_rows`, `partial_rows`, `failed_rows` | Counts over accepted records |
 | `logical_operations` | DAG steps that reach the handler boundary (excluding blocked steps) |
 | `executed_handler_calls` | Actual calls into underlying handlers, including repeats that are ineligible for memoization |
-| `reused_operations` | Eligible logical operations satisfied by an earlier successful in-job result |
-| `memoized_results`, `memo_capacity_skips` | Retained successful keys and uncached successes due to capacity limit |
+| `reused_operations` | Eligible logical operations satisfied by an earlier in-job result: a success, or a kept `AMBIGUOUS`/`NOT_FOUND` answer |
+| `memoized_results`, `memo_capacity_skips` | Retained keys and answers left unretained due to the capacity limit |
 
 Without SQLite, `logical_operations = executed_handler_calls + reused_operations`. With explicit persistent caching, the accounting becomes `logical_operations = executed_handler_calls + reused_operations + persistent_cache_hits`. Cache misses and writes are diagnostic counters, not additional operation outcomes. Report blocked operations separately if the implementation exposes them.
 

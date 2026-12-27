@@ -164,8 +164,13 @@ def build_live_executor(
     ``reuse`` lets a run take what an earlier run with the same caches already
     confirmed instead of asking the source again: verified entities with their
     reports, and values read from a source record. Only successes are kept, so
-    a name without a confirmed match is asked for again, and a user's own
-    selection never comes from a cache.
+    a name without a confirmed match is asked for again by the next run, and a
+    user's own selection never comes from a cache.
+
+    Within one run, with or without ``reuse``, a name the source calls ambiguous
+    or does not know is asked once: the rows that repeat it share the answer and
+    its review item (``JobExecutionPolicy.kept_unresolved``). A failed request is
+    never kept, so the next row with that name asks again.
 
     A registry that holds ``web_lookup`` (the one built for a fallback plan) needs
     ``web_lookup``: without it the assembly refuses, so that no row fails one by one.
@@ -437,6 +442,14 @@ def build_live_executor(
                 frozenset({(EXTRACTION_CAPABILITY, extraction_source)})
                 if reuse and extraction_handler is not None and _EXTRACTION_BINDING.reusable
                 else frozenset()
+            ),
+            # A name the source calls ambiguous or does not know is asked once per run;
+            # the rows that repeat it share the answer and its review item. In the run's
+            # memory only, with or without the persistent reuse.
+            kept_unresolved=frozenset(
+                (binding.capability_id, binding.source_id)
+                for binding in BINDINGS
+                if binding.name_resolution is not None and binding.capability_id in selected
             ),
         ),
         persistent_cache=reuse[0] if reuse else None,

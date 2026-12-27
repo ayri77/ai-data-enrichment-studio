@@ -55,6 +55,10 @@ class JobExecutionPolicy(BaseModel):
     # Bindings whose answer "nothing found" is kept like a found answer. Only that one
     # code: a failure of delivery or of the input is not an answer and is never kept.
     kept_nothing_found: frozenset[tuple[str, str]] = Field(default_factory=frozenset)
+    # Bindings whose answers "ambiguous" and "not found" are kept for the rest of the
+    # job, so that a repeated name asks the source once. In the job's memory only:
+    # they are never written to a persistent cache, and no other failure is kept.
+    kept_unresolved: frozenset[tuple[str, str]] = Field(default_factory=frozenset)
 
     @field_validator("memoizable_providers")
     @classmethod
@@ -74,6 +78,8 @@ class JobExecutionPolicy(BaseModel):
                 raise ValueError("Persistent cache TTL must be positive and finite.")
         if not self.kept_nothing_found <= self.persistent_cache_ttls.keys():
             raise ValueError("Keeping 'nothing found' requires a persistent cache TTL.")
+        if not self.kept_unresolved <= self.memoizable_providers:
+            raise ValueError("Keeping unresolved answers requires a memoizable provider.")
         return self
 
 
@@ -130,11 +136,12 @@ class JobExecutionMetrics(BaseModel):
             raise ValueError(
                 "Handler calls, memory reuse and SQLite hits must sum to logical_operations."
             )
-        successful_sources = self.executed_handler_calls + self.persistent_cache_hits
-        if self.memoized_results > successful_sources:
-            raise ValueError("Retained memoized results cannot exceed successful result sources.")
-        if self.memo_capacity_skips > successful_sources:
-            raise ValueError("Memo capacity skips cannot exceed successful result sources.")
+        # Every retained answer came from a handler call or a persistent hit.
+        answer_sources = self.executed_handler_calls + self.persistent_cache_hits
+        if self.memoized_results > answer_sources:
+            raise ValueError("Retained memoized results cannot exceed their result sources.")
+        if self.memo_capacity_skips > answer_sources:
+            raise ValueError("Memo capacity skips cannot exceed their result sources.")
         if self.persistent_cache_invalid_entries > self.persistent_cache_misses:
             raise ValueError("Invalid cache entries cannot exceed persistent cache misses.")
         if self.persistent_cache_writes > self.executed_handler_calls:

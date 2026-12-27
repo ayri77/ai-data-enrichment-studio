@@ -1,5 +1,6 @@
 """Audited JobExecutor integration: DAG, paired memo, cache and row-linked reports."""
 
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import Mock
@@ -18,9 +19,14 @@ from ai_data_enrichment.domain.enrichment_plan import (
     StepOutputReference,
 )
 from ai_data_enrichment.execution.job_executor import JobExecutor
-from ai_data_enrichment.execution.job_models import InputRecord, JobExecutionPolicy
+from ai_data_enrichment.execution.job_models import (
+    InputRecord,
+    JobExecutionPolicy,
+    JobExecutionResult,
+)
 from ai_data_enrichment.execution.models import EntityRef, GeoPoint, Quantity, RuntimeValue
 from ai_data_enrichment.providers.geodesic import GeodesicDistanceHandler
+from ai_data_enrichment.providers.http_transport import JsonTransport
 from ai_data_enrichment.providers.open_meteo import OpenMeteoGeocodingHandler
 from ai_data_enrichment.providers.open_meteo_resolution import OpenMeteoResolutionService
 from ai_data_enrichment.providers.request_policy import (
@@ -118,6 +124,8 @@ def _job(
     memoize_local: bool = False,
     max_memoized_results: int = 1000,
     request_session: ProviderRequestSession | None = None,
+    keep_unresolved: bool = False,
+    service_transport: JsonTransport | None = None,
 ) -> JobExecutor:
     return JobExecutor(
         handlers={
@@ -141,8 +149,11 @@ def _job(
                 if persistent_cache is not None and memoize
                 else {}
             ),
+            kept_unresolved=(
+                frozenset({("geocode", "open-meteo")}) if keep_unresolved else frozenset()
+            ),
         ),
-        resolution_services={"geocode": OpenMeteoResolutionService(transport)},
+        resolution_services={"geocode": OpenMeteoResolutionService(service_transport or transport)},
         resolution_policies={"geocode": policy or _policy()},
         resolution_cache=persistent_cache,
         request_session=request_session,
@@ -211,6 +222,135 @@ def test_strict_ambiguity_is_grouped_but_not_cached_as_success() -> None:
     assert len(result.resolution_report.operations) == 1
     assert len(result.resolution_report.operations[0].record_links) == 3
     assert result.resolution_report.operations[0].report.decision.status == "needs_review"
+
+
+def _rows_and_report(result: JobExecutionResult) -> tuple[object, object]:
+    assert result.resolution_report is not None
+    return (
+        [(record.record_id, record.row_result) for record in result.records],
+        result.resolution_report.model_dump(mode="json"),
+    )
+
+
+def test_a_repeated_ambiguous_name_asks_once_and_keeps_the_review_item_and_report() -> None:
+    rows = [_record(i) for i in range(1, 6)]
+    before_transport = StubJsonTransport({"results": _locations()})
+    before = _job(before_transport, policy=_policy(strict=True)).execute(
+        _plan(), rows, job_id="job-1"
+    )
+    transport = StubJsonTransport({"results": _locations()})
+    kept = _job(transport, policy=_policy(strict=True), keep_unresolved=True).execute(
+        _plan(), rows, job_id="job-1"
+    )
+
+    assert (len(before_transport.requests), len(transport.requests)) == (5, 1)
+    assert kept.metrics.executed_handler_calls == 1
+    assert kept.metrics.reused_operations == 4
+    assert kept.metrics.logical_operations == before.metrics.logical_operations == 5
+    assert kept.metrics.failed_rows == 5
+    # One review item, linked from every row, with the full candidate set.
+    assert kept.resolution_report is not None
+    assert kept.resolution_report.status == "awaiting_review"
+    (item,) = kept.resolution_report.operations
+    assert item.report.decision.status == "needs_review"
+    assert len(item.report.candidate_set.candidates) == 2
+    assert [(link.record_id, link.step_id) for link in item.record_links] == [
+        (f"row-{i}", "geocode") for i in range(1, 6)
+    ]
+    assert all(r.row_result.steps[0].result.error_code == "AMBIGUOUS" for r in kept.records)
+    # Rows, report and audit are what they were when every row asked the source.
+    assert _rows_and_report(kept) == _rows_and_report(before)
+
+
+def test_a_repeated_name_the_source_does_not_know_asks_once() -> None:
+    rows = [_record(i) for i in range(1, 5)]
+    before_transport = StubJsonTransport({"results": []})
+    before = _job(before_transport).execute(_plan(), rows, job_id="job-1")
+    transport = StubJsonTransport({"results": []})
+    kept = _job(transport, keep_unresolved=True).execute(_plan(), rows, job_id="job-1")
+
+    assert (len(before_transport.requests), len(transport.requests)) == (4, 1)
+    assert kept.metrics.executed_handler_calls == 1
+    assert kept.metrics.reused_operations == 3
+    assert all(r.row_result.steps[0].result.error_code == "NOT_FOUND" for r in kept.records)
+    assert kept.resolution_report is not None
+    (item,) = kept.resolution_report.operations
+    assert item.report.decision.status == "unresolved"
+    assert len(item.record_links) == 4
+    assert _rows_and_report(kept) == _rows_and_report(before)
+
+
+def test_a_provider_error_is_asked_again_on_every_row_even_when_answers_are_kept() -> None:
+    transport = StubJsonTransport({}, error=OSError("connection reset"))
+    result = _job(transport, policy=_policy(strict=True), keep_unresolved=True).execute(
+        _plan(), [_record(i) for i in range(1, 5)]
+    )
+    assert len(transport.requests) == 4
+    assert result.metrics.executed_handler_calls == 4
+    assert result.metrics.reused_operations == 0
+    assert result.metrics.memoized_results == 0
+    assert all(r.row_result.steps[0].result.error_code == "PROVIDER_ERROR" for r in result.records)
+    assert result.resolution_report is not None
+    assert result.resolution_report.status == "failed"
+
+    # A passing error does not stand in for the answer: the next row asks, and the
+    # answer it gets is the one the remaining rows share.
+    transport.error = None
+    transport.payload = {"results": _locations()}
+    failing = _FailFirst(transport)
+    job = _job(
+        transport, policy=_policy(strict=True), keep_unresolved=True, service_transport=failing
+    )
+    mixed = job.execute(_plan(), [_record(i) for i in range(1, 5)])
+    assert [r.row_result.steps[0].result.error_code for r in mixed.records] == [
+        "PROVIDER_ERROR",
+        "AMBIGUOUS",
+        "AMBIGUOUS",
+        "AMBIGUOUS",
+    ]
+    assert failing.calls == 2
+    assert mixed.metrics.reused_operations == 2
+
+
+class _FailFirst:
+    """Fail the first request, then answer from the wrapped transport."""
+
+    def __init__(self, transport: StubJsonTransport) -> None:
+        self._transport = transport
+        self.calls = 0
+
+    def get_json(self, *, url: str, params: Mapping[str, str], timeout_seconds: float) -> object:
+        self.calls += 1
+        if self.calls == 1:
+            raise OSError("connection reset")
+        return self._transport.get_json(url=url, params=params, timeout_seconds=timeout_seconds)
+
+
+@pytest.mark.parametrize(
+    ("payload", "strict", "code"),
+    [({"results": _locations()}, True, "AMBIGUOUS"), ({"results": []}, False, "NOT_FOUND")],
+)
+def test_unresolved_answers_are_not_written_to_the_paired_sqlite_cache(
+    tmp_path: Path, payload: dict[str, object], strict: bool, code: str
+) -> None:
+    path = tmp_path / "audited.db"
+    transport = StubJsonTransport(payload)
+    with SQLiteResolutionCache(path) as cache:
+        for job_number in (1, 2):
+            result = _job(
+                transport,
+                policy=_policy(strict=strict),
+                persistent_cache=cache,
+                keep_unresolved=True,
+            ).execute(_plan(), [_record(1), _record(2), _record(3)], job_id=f"job-{job_number}")
+            assert all(r.row_result.steps[0].result.error_code == code for r in result.records)
+            assert result.metrics.persistent_cache_writes == 0
+            assert result.metrics.persistent_cache_hits == 0
+            assert result.metrics.reused_operations == 2
+            # One request per job: the second job found nothing kept.
+            assert len(transport.requests) == job_number
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM resolution_cache").fetchone() == (0,)
 
 
 def test_1000_rows_preserve_two_region_decisions_and_source_provenance() -> None:
@@ -532,3 +672,63 @@ def test_wikidata_audited_job_produces_verified_entity_for_elevation_dependency(
         record.row_result.steps[1].result.value == Quantity(value=8848.86, unit="m")
         for record in result.records
     )
+
+
+def test_a_repeated_mountain_wikidata_does_not_know_costs_one_search() -> None:
+    transport = Mock()
+    transport.get_json.return_value = {"search": []}
+
+    def job(*, keep: bool) -> JobExecutor:
+        binding = ("resolve_entity", "wikidata")
+        return JobExecutor(
+            handlers={"resolve_entity": WikidataMountainResolver(transport)},
+            selected_providers={"resolve_entity": "wikidata"},
+            configuration_ids={"resolve_entity": "mountains-v1"},
+            capability_versions={"resolve_entity": "1.0"},
+            provider_versions={"resolve_entity": "wikidata-v1"},
+            policy=JobExecutionPolicy(
+                memoizable_providers=frozenset({binding}),
+                kept_unresolved=frozenset({binding}) if keep else frozenset(),
+            ),
+            resolution_services={"resolve_entity": WikidataMountainResolutionService(transport)},
+            resolution_policies={
+                "resolve_entity": ResolutionPolicy(policy_id="strict_mountain", version="1.0")
+            },
+        )
+
+    plan = EnrichmentPlan(
+        version="1.0",
+        steps=[
+            PlanStep(
+                id="mountain",
+                capability="resolve_entity",
+                inputs={
+                    "name": ColumnReference(kind="column", name="Mountain"),
+                    "country": ColumnReference(kind="column", name="Country"),
+                },
+                parameters={"entity_type": "mountain"},
+            )
+        ],
+        outputs=[],
+        assumptions=[],
+    )
+    rows = [
+        InputRecord(
+            record_id=f"row-{index}", values={"Mountain": "Mount Toubkal", "Country": "Morocco"}
+        )
+        for index in range(1, 6)
+    ]
+    before = job(keep=False).execute(plan, rows, job_id="job-1")
+    requests_before = transport.get_json.call_count
+    kept = job(keep=True).execute(plan, rows, job_id="job-1")
+    requests_kept = transport.get_json.call_count - requests_before
+
+    assert all(r.row_result.steps[0].result.error_code == "NOT_FOUND" for r in kept.records)
+    assert requests_before == 5 * requests_kept
+    assert kept.metrics.executed_handler_calls == 1
+    assert kept.metrics.reused_operations == 4
+    assert kept.resolution_report is not None
+    (item,) = kept.resolution_report.operations
+    assert item.report.decision.status == "unresolved"
+    assert len(item.record_links) == 5
+    assert _rows_and_report(kept) == _rows_and_report(before)

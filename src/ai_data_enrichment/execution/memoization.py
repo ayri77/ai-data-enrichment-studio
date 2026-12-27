@@ -1,9 +1,10 @@
 """Bounded job-local deduplication with optional cross-job SQLite reuse.
 
 No changes to DAG ordering, provider adapters, retry budgets or HTTP transport.
-Only explicitly approved successful operations are stored at either cache level; the one
-exception is the answer "nothing found" of a binding that asks for it (see
-``JobExecutionPolicy.kept_nothing_found``).
+Only explicitly approved successful operations are stored at either cache level, with two
+exceptions a binding has to ask for: the answer "nothing found", kept at both levels (see
+``JobExecutionPolicy.kept_nothing_found``), and the answers "ambiguous" and "not found" of
+a name search, kept in the job's memory only (``JobExecutionPolicy.kept_unresolved``).
 """
 
 from collections.abc import Mapping
@@ -25,6 +26,10 @@ from ai_data_enrichment.execution.sqlite_cache import SQLiteOperationCache
 
 NOTHING_FOUND = "NOTHING_FOUND"
 _NOTHING_FOUND_MESSAGE = "The web search found no traceable value for any column."
+# The two answers of a name search that are not a found record. A repeat of the same
+# name would get the same answer, so a binding may keep them for the rest of a job.
+# A failed request, a refused budget or an incomplete search is not among them.
+UNRESOLVED_ANSWERS = frozenset({"AMBIGUOUS", "NOT_FOUND"})
 
 
 def _nothing_found_entry(message: str | None) -> OperationResult:
@@ -185,6 +190,14 @@ class _MemoizingHandler:
             session._persistent_cache_writes += 1
             if key is not None:
                 session._retain_success(key, result)
+        elif (
+            key is not None
+            and result.error_code in UNRESOLVED_ANSWERS
+            and binding in session._policy.kept_unresolved
+        ):
+            # Also an answer of the source, but kept for this job only: nothing is
+            # written to the persistent cache, so the next job asks again.
+            session._retain_success(key, result)
         return result
 
 
@@ -225,7 +238,10 @@ class JobMemoization:
         return dict(self._kept_operations)
 
     def _retain_success(self, key: _OperationKey, result: OperationResult) -> None:
-        """Keep approved successes up to the configured in-memory capacity."""
+        """Keep an answer up to the configured in-memory capacity.
+
+        A success, or a failure that a policy field names as an answer to keep.
+        """
         if self._capacity.reserve():
             self._cache[key] = result
         else:

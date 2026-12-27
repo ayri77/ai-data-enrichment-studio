@@ -85,6 +85,29 @@ def run(
     return executor.execute(PLAN, RECORDS, job_id=job_id, previous_job_id=previous_job_id)
 
 
+def test_the_assembled_executor_asks_once_for_a_repeated_ambiguous_city() -> None:
+    transport = StubJsonTransport({"results": BERLINS})
+    records = [
+        InputRecord(record_id=f"Sheet1!{row}", values={"city": "Berlin", "country": "Germany"})
+        for row in range(2, 8)
+    ]
+    executor = build_live_executor(builtin_registry(), audit_capitals=True, transport=transport)
+    result = executor.execute(PLAN, records, job_id="job-1")
+
+    assert len(transport.requests) == 1
+    assert result.metrics.executed_handler_calls == 1
+    assert result.metrics.reused_operations == 5
+    assert result.resolution_report is not None
+    (item,) = result.resolution_report.operations
+    assert item.report.decision.status == "needs_review"
+    assert [link.record_id for link in item.record_links] == [r.record_id for r in records]
+
+
+def test_the_assembled_executor_keeps_unresolved_answers_for_name_searches_only() -> None:
+    policy = build_live_executor(builtin_registry(), transport=StubJsonTransport({}))._policy
+    assert policy.kept_unresolved == {("geocode", "open-meteo"), ("resolve_entity", "wikidata")}
+
+
 def first_pass(tmp_path: Path) -> tuple[JobExecutionResult, Path]:
     workbook = tmp_path / "source.xlsx"
     workbook.write_bytes(b"input-version-1")
