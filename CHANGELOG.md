@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A name the source calls ambiguous or does not know is asked once per run. Before, only a found
+  name was remembered, so every row that repeated such a name asked the source again; on the
+  sample mountains file that was most of the time and requests (measured on 2026-12-25). The
+  answers `AMBIGUOUS` and `NOT_FOUND` are kept in the run's memory only
+  (`JobExecutionPolicy.kept_unresolved`, set by the executor for the city and mountain
+  searches): nothing is written to the SQLite caches, so the next run asks again, and a failed
+  request is never kept. The rows still share one review item, the report and audit are
+  unchanged, and the repeats count as reused operations. See
+  [job execution](docs/05-m2-job-execution.md#3-deduplication-and-reuse-semantics).
 - The Overview lists what the system can do as a catalog: category tiles that filter, capability cards grouped by category, each card opening in place (what it needs, what it gives, an example; the contract in Advanced), and the AI web search as a category of its own. The category is declared with the binding on the server (`GET /api/capabilities` gains `category` per entry and `categories`), so a new capability appears in the right group without a change to the interface; the planner is not told.
 - A probe outside the application for building a table from e-mails (first task: subscriptions
   and recurring payments): `scripts/experiment_mail_extraction.py` reads `.eml` files, cleans and

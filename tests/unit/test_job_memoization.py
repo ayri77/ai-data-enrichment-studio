@@ -1,6 +1,8 @@
 """Unit tests for bounded job-scoped success-only operation reuse."""
 
+import sqlite3
 from collections.abc import Mapping
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -16,6 +18,7 @@ from ai_data_enrichment.execution.models import (
     Quantity,
     RuntimeValue,
 )
+from ai_data_enrichment.execution.sqlite_cache import SQLiteOperationCache
 
 
 class RecordingHandler:
@@ -321,3 +324,135 @@ def test_nothing_found_is_kept_only_for_the_binding_that_asks_for_it() -> None:
                 assert result.error_code == "NOTHING_FOUND"
         # The second job read the answer of the first for the one binding only.
         assert (handlers[kept].calls, handlers[other].calls) == (1, 2)
+
+
+class ScriptedHandler:
+    """Answer each call with the next scripted failure code; the last one repeats."""
+
+    def __init__(self, *codes: str) -> None:
+        self.codes = list(codes)
+        self.calls = 0
+
+    def execute(
+        self, *, inputs: Mapping[str, RuntimeValue], parameters: Mapping[str, str]
+    ) -> OperationResult:
+        code = self.codes[min(self.calls, len(self.codes) - 1)]
+        self.calls += 1
+        return OperationResult(status="failure", error_code=code, message=f"{code} #{self.calls}")
+
+
+BINDING = ("resolve_entity", "wikidata")
+
+
+def keeping_policy(*, capacity: int = 10) -> JobExecutionPolicy:
+    return JobExecutionPolicy(
+        max_memoized_results=capacity,
+        memoizable_providers=frozenset({BINDING}),
+        kept_unresolved=frozenset({BINDING}),
+    )
+
+
+@pytest.mark.parametrize("code", ["AMBIGUOUS", "NOT_FOUND"])
+def test_a_repeated_unresolved_name_asks_the_source_once_in_a_job(code: str) -> None:
+    session = JobMemoization(keeping_policy())
+    handler = ScriptedHandler(code)
+    memo = wrap(session, handler)
+    results = [memo.execute(inputs={"name": "Mount Fuji"}, parameters={}) for _ in range(5)]
+
+    assert handler.calls == 1
+    # Every row gets the very answer of the first, message included.
+    assert results == [results[0]] * 5
+    assert (results[0].status, results[0].error_code) == ("failure", code)
+    metrics = session.snapshot_metrics()
+    assert metrics.logical_operations == 5
+    assert metrics.executed_handler_calls == 1
+    assert metrics.reused_operations == 4
+    assert metrics.memoized_results == 1
+
+    # Another name is another question.
+    memo.execute(inputs={"name": "Mont Blanc"}, parameters={})
+    assert handler.calls == 2
+
+
+@pytest.mark.parametrize("code", ["AMBIGUOUS", "NOT_FOUND"])
+def test_unresolved_answers_are_asked_again_without_the_opt_in(code: str) -> None:
+    session = JobMemoization(policy())
+    handler = ScriptedHandler(code)
+    memo = wrap(session, handler)
+    for _ in range(3):
+        memo.execute(inputs={"name": "Mount Fuji"}, parameters={})
+    assert handler.calls == 3
+    assert session.snapshot_metrics().reused_operations == 0
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "PROVIDER_ERROR",
+        "RETRY_EXHAUSTED",
+        "REQUEST_BUDGET_EXCEEDED",
+        "INVALID_RESPONSE",
+        "INCOMPLETE_VERIFICATION",
+    ],
+)
+def test_a_failure_that_is_not_an_answer_is_asked_again_on_every_row(code: str) -> None:
+    session = JobMemoization(keeping_policy())
+    handler = ScriptedHandler(code)
+    memo = wrap(session, handler)
+    for _ in range(4):
+        assert memo.execute(inputs={"name": "K2"}, parameters={}).error_code == code
+    assert handler.calls == 4
+    metrics = session.snapshot_metrics()
+    assert (metrics.reused_operations, metrics.memoized_results) == (0, 0)
+
+
+def test_an_answer_after_a_provider_error_is_the_one_that_is_kept() -> None:
+    session = JobMemoization(keeping_policy())
+    handler = ScriptedHandler("PROVIDER_ERROR", "AMBIGUOUS")
+    memo = wrap(session, handler)
+    codes = [memo.execute(inputs={"name": "K2"}, parameters={}).error_code for _ in range(4)]
+    assert codes == ["PROVIDER_ERROR", "AMBIGUOUS", "AMBIGUOUS", "AMBIGUOUS"]
+    assert handler.calls == 2
+
+
+def test_kept_unresolved_answers_share_the_memo_capacity() -> None:
+    session = JobMemoization(keeping_policy(capacity=1))
+    handler = ScriptedHandler("NOT_FOUND")
+    memo = wrap(session, handler)
+    for name in ("Mount Toubkal", "Mount Toubkal", "Atlantis Peak", "Atlantis Peak"):
+        memo.execute(inputs={"name": name}, parameters={})
+    assert handler.calls == 3
+    metrics = session.snapshot_metrics()
+    assert (metrics.memoized_results, metrics.memo_capacity_skips) == (1, 2)
+
+
+@pytest.mark.parametrize("code", ["AMBIGUOUS", "NOT_FOUND"])
+def test_unresolved_answers_never_reach_the_persistent_cache(code: str, tmp_path: Path) -> None:
+    path = tmp_path / "operations.sqlite3"
+    configured = JobExecutionPolicy(
+        memoizable_providers=frozenset({BINDING}),
+        persistent_cache_ttls={BINDING: 60.0},
+        kept_unresolved=frozenset({BINDING}),
+    )
+    handler = ScriptedHandler(code)
+    with SQLiteOperationCache(path) as cache:
+        for expected_calls in (1, 2):
+            session = JobMemoization(configured, cache)
+            memo = session.wrap_handler(
+                capability_id=BINDING[0],
+                provider_id=BINDING[1],
+                configuration_id="c",
+                handler=handler,
+                capability_version="1.0",
+                provider_version="1.0",
+            )
+            for _ in range(3):
+                assert memo.execute(inputs={"name": "x"}, parameters={}).error_code == code
+            # Once per job: the next job finds nothing kept and asks again.
+            assert handler.calls == expected_calls
+            metrics = session.snapshot_metrics()
+            assert metrics.persistent_cache_writes == 0
+            assert metrics.persistent_cache_hits == 0
+            assert metrics.reused_operations == 2
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM operation_cache").fetchone() == (0,)

@@ -64,7 +64,7 @@ A cache store/load API should return a typed hit/miss without synthesizing provi
 
 - Each eligible (capability, provider) binding receives an explicit, positive `ttl_seconds` under application policy. No uniform hard-coded TTL for every source.
 - Expiry is checked using an injected UTC wall-clock source. `now >= expires_at` means expired. A controlled clock enables deterministic tests without sleep.
-- Cache only approved successful immutable `OperationResult` values; **do not persist failures**, including `NOT_FOUND`, `AMBIGUOUS`, timeouts, HTTP 429/5xx and transient network errors. Failure caching is not required for #35.
+- Cache only approved successful immutable `OperationResult` values; **do not persist failures**, including `NOT_FOUND`, `AMBIGUOUS`, timeouts, HTTP 429/5xx and transient network errors. Failure caching is not required for #35. The later in-job reuse of `AMBIGUOUS` and `NOT_FOUND` (`JobExecutionPolicy.kept_unresolved`, see [job execution](05-m2-job-execution.md#3-deduplication-and-reuse-semantics)) lives in the job's memory and writes nothing here.
 - On expiry, missing entry, version/config incompatibility, or unsupported typed value: treat as a miss and invoke the provider. Never serve stale data as verified.
 - On a **corrupt entry payload**, treat that entry as a miss, record an invalid/corrupt-entry diagnostic, and remove/quarantine it safely. Do not silently return a corrupted value or change its Evidence.
 - On unsupported *database schema version*, do **not** drop/migrate/recreate a populated DB silently. Raise an actionable compatibility error; document a safe reset/rebuild path.
